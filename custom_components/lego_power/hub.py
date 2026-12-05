@@ -23,6 +23,14 @@ _LOGGER = logging.getLogger(__name__)
 # How many times bleak-retry-connector retries a single connection attempt.
 _CONNECT_ATTEMPTS = 3
 
+# Send every command as an ATT Write Request (with response), not as a Write
+# Command. LEGO hubs (seen on the City Hub 88009) answer even a Write Command
+# with a Write Response. BlueZ treats that as an unexpected ATT response and
+# shuts the ATT bearer down; the kernel then drops the link about two seconds
+# later and the hub stops the motor on disconnect. With a Write Request the
+# response is expected, the link stays up, and a failed write is reported.
+_WRITE_WITH_RESPONSE = True
+
 
 class LegoPowerConnectionError(Exception):
     """Raised when the hub cannot be reached over Bluetooth."""
@@ -213,7 +221,7 @@ class LegoPowerHub:
                     await client.write_gatt_char(
                         LEGO_HUB_CHARACTERISTIC_UUID,
                         lego.stop_motor(self.port, brake=self.brake_on_stop),
-                        response=False,
+                        response=_WRITE_WITH_RESPONSE,
                     )
                 except (BleakError, asyncio.TimeoutError):
                     _LOGGER.debug("Error stopping motor on disconnect", exc_info=True)
@@ -232,9 +240,15 @@ class LegoPowerHub:
             self._running = True
         else:
             if self.connected:
-                await self._write(
-                    lego.stop_motor(self.port, brake=self.brake_on_stop)
-                )
+                try:
+                    await self._write(
+                        lego.stop_motor(self.port, brake=self.brake_on_stop)
+                    )
+                except LegoPowerConnectionError:
+                    # The hub stops its motors by itself when the link drops,
+                    # so a stop that fails for lack of a link has succeeded.
+                    if self.connected:
+                        raise
             self._running = False
         self._notify()
 
@@ -245,7 +259,7 @@ class LegoPowerHub:
             raise LegoPowerConnectionError("Not connected to the LEGO hub")
         try:
             await client.write_gatt_char(
-                LEGO_HUB_CHARACTERISTIC_UUID, data, response=False
+                LEGO_HUB_CHARACTERISTIC_UUID, data, response=_WRITE_WITH_RESPONSE
             )
         except (BleakError, asyncio.TimeoutError) as err:
             raise LegoPowerConnectionError(
