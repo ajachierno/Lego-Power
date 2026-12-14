@@ -66,6 +66,8 @@ class LegoPowerHub:
         self._running = False
         self._should_stay_connected = False
         self._callbacks: set[Callable[[], None]] = set()
+        self._button_callbacks: set[Callable[[bool], None]] = set()
+        self._button_pressed: bool | None = None
         self._battery_level: int | None = None
         # Hub alerts as last reported: alert type -> active.
         self._alerts: dict[int, bool] = {}
@@ -121,6 +123,17 @@ class LegoPowerHub:
 
         def _remove() -> None:
             self._callbacks.discard(callback)
+
+        return _remove
+
+    def register_button_callback(
+        self, callback: Callable[[bool], None]
+    ) -> Callable[[], None]:
+        """Register a listener for the hub's own button (True = pressed)."""
+        self._button_callbacks.add(callback)
+
+        def _remove() -> None:
+            self._button_callbacks.discard(callback)
 
         return _remove
 
@@ -210,6 +223,7 @@ class LegoPowerHub:
             self._should_stay_connected = True
             # The hub announces every port again after each connect.
             self._attached.clear()
+            self._button_pressed = None
 
             try:
                 await client.start_notify(
@@ -268,7 +282,11 @@ class LegoPowerHub:
     @staticmethod
     def _subscriptions() -> list[bytes]:
         """Return the messages that make the hub report its state."""
-        messages = [lego.enable_battery_updates(), lego.request_battery_level()]
+        messages = [
+            lego.enable_battery_updates(),
+            lego.request_battery_level(),
+            lego.enable_button_updates(),
+        ]
         for alert in HUB_ALERTS:
             messages += [lego.enable_alert_updates(alert), lego.request_alert(alert)]
         return messages
@@ -353,7 +371,8 @@ class LegoPowerHub:
     def _handle_notification(self, _sender: int, data: bytearray) -> None:
         """Handle inbound notifications from the hub.
 
-        Battery level, hub alerts and port attach/detach events are interpreted;
+        Battery level, the hub button, hub alerts and port attach/detach events
+        are interpreted;
         the other payloads just keep the link active.
         """
         _LOGGER.debug("Notification from %s: %s", self.address, data.hex())
@@ -362,6 +381,17 @@ class LegoPowerHub:
         if level is not None and level != self._battery_level:
             self._battery_level = level
             self._notify()
+            return
+
+        pressed = lego.parse_button(message)
+        if pressed is not None:
+            # The hub answers the subscription with the current state. That
+            # first report is not a press or a release, so it only sets the
+            # baseline; after that every change is passed on.
+            previous, self._button_pressed = self._button_pressed, pressed
+            if previous is not None and previous != pressed:
+                for callback in list(self._button_callbacks):
+                    callback(pressed)
             return
 
         alert = lego.parse_alert(message)
