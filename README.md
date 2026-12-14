@@ -16,8 +16,9 @@ supports **multiple hubs**, each added as its own device.
 > endorse this project.
 
 > [!WARNING]
-> **Tested only on the LEGO® Piano (21323).** Other Powered Up hubs and motors
-> should work, but are unverified. **Do not run the piano motor at full speed —
+> **Tested on the LEGO® Piano (21323) and on a City Hub (88009) with a train
+> motor.** Other Powered Up hubs and motors should work, but are unverified.
+> **Do not run the piano motor at full speed —
 > the gears will skip.** The default speed is a safe **50 %**; raise it carefully.
 
 ## Features
@@ -27,6 +28,12 @@ supports **multiple hubs**, each added as its own device.
 - 🏎️ **Speed control** — a live slider (1–100%); defaults to a gear-safe 50%.
 - 📶 **Connected** binary sensor — shows the live Bluetooth connection status.
 - 🔋 **Battery** sensor — the hub's battery level in percent, as the hub reports it.
+- 🚦 **Hub alerts** — low voltage, high current, low signal strength and over
+  power, as the hub itself reports them.
+- 💡 **Hub light** — colour and brightness of the status light on the hub.
+- 🔘 **Hub button** — presses of the button on the hub as an automation trigger.
+- 🐢 **Soft start** — optionally ramp the motor up, so a train does not spin its wheels.
+- ⏻ **Switch off** — power the hub down from Home Assistant.
 - ➕ **Multiple devices** — add as many hubs as you like, one config entry each.
 - 🔁 **Auto‑reconnect** — re‑establishes the link when the hub comes back in range.
 - 🎚️ **Live device controls** — motor port, direction (Reverse toggle) and
