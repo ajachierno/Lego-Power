@@ -56,6 +56,8 @@ class LegoPowerHub:
         self._should_stay_connected = False
         self._callbacks: set[Callable[[], None]] = set()
         self._battery_level: int | None = None
+        # What the hub says is plugged into each port: port id -> IO type id.
+        self._attached: dict[int, int] = {}
 
     @staticmethod
     def _clamp_speed(value: int) -> int:
@@ -189,6 +191,8 @@ class LegoPowerHub:
 
             self._client = client
             self._should_stay_connected = True
+            # The hub announces every port again after each connect.
+            self._attached.clear()
 
             try:
                 await client.start_notify(
@@ -292,11 +296,22 @@ class LegoPowerHub:
     def _handle_notification(self, _sender: int, data: bytearray) -> None:
         """Handle inbound notifications from the hub.
 
-        Only battery level updates are interpreted; the other payloads (port
-        info, hub alerts, etc.) just keep the link active.
+        Battery level updates and port attach/detach events are interpreted;
+        the other payloads just keep the link active.
         """
         _LOGGER.debug("Notification from %s: %s", self.address, data.hex())
-        level = lego.parse_battery_level(bytes(data))
+        message = bytes(data)
+        level = lego.parse_battery_level(message)
         if level is not None and level != self._battery_level:
             self._battery_level = level
+            self._notify()
+            return
+
+        attached = lego.parse_attached_io(message)
+        if attached is not None:
+            port, event, io_type = attached
+            if event == lego.IO_EVENT_DETACHED:
+                self._attached.pop(port, None)
+            elif io_type is not None:
+                self._attached[port] = io_type
             self._notify()
