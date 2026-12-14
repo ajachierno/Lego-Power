@@ -1,7 +1,8 @@
 """Helpers for building LEGO Wireless Protocol v3 messages.
 
 Only the small subset of the protocol required to start and stop a motor on a
-LEGO Powered Up hub is implemented here. See the official specification:
+LEGO Powered Up hub, and to read its battery level, is implemented here. See
+the official specification:
 https://lego.github.io/lego-ble-wireless-protocol-docs/
 
 All commands are "Port Output Commands" (message type ``0x81``) using the
@@ -55,3 +56,47 @@ def stop_motor(port: int, *, brake: bool = False) -> bytes:
     """Build a command stopping the motor (coast by default, or brake)."""
     value = POWER_BRAKE if brake else POWER_FLOAT
     return _port_output(port, bytes([_signed_byte(value)]))
+
+
+# --- Hub properties (message type 0x01) -------------------------------------
+# Section 3.4 of the specification. Used here only for the battery level,
+# property 0x06 "Battery Voltage", which despite its name is a percentage
+# (UInt8, 0..100).
+MSG_HUB_PROPERTIES = 0x01
+HUB_PROPERTY_BATTERY_VOLTAGE = 0x06
+HUB_PROPERTY_OP_ENABLE_UPDATES = 0x02
+HUB_PROPERTY_OP_REQUEST_UPDATE = 0x05
+HUB_PROPERTY_OP_UPDATE = 0x06
+
+
+def _hub_property(prop: int, operation: int) -> bytes:
+    """Build a downstream Hub Properties message without payload."""
+    body = bytes([HUB_ID, MSG_HUB_PROPERTIES, prop & 0xFF, operation & 0xFF])
+    return bytes([len(body) + 1]) + body
+
+
+def enable_battery_updates() -> bytes:
+    """Build a command making the hub report battery level changes."""
+    return _hub_property(HUB_PROPERTY_BATTERY_VOLTAGE, HUB_PROPERTY_OP_ENABLE_UPDATES)
+
+
+def request_battery_level() -> bytes:
+    """Build a command asking the hub for its current battery level."""
+    return _hub_property(HUB_PROPERTY_BATTERY_VOLTAGE, HUB_PROPERTY_OP_REQUEST_UPDATE)
+
+
+def parse_battery_level(data: bytes) -> int | None:
+    """Return the battery percentage from an upstream message, if it is one.
+
+    A battery update is ``[length, hub id, 0x01, 0x06, 0x06, percentage]``.
+    Any other message, or a value outside 0..100, yields ``None``.
+    """
+    if (
+        len(data) < 6
+        or data[2] != MSG_HUB_PROPERTIES
+        or data[3] != HUB_PROPERTY_BATTERY_VOLTAGE
+        or data[4] != HUB_PROPERTY_OP_UPDATE
+    ):
+        return None
+    level = data[5]
+    return level if 0 <= level <= 100 else None
