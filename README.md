@@ -16,8 +16,9 @@ supports **multiple hubs**, each added as its own device.
 > endorse this project.
 
 > [!WARNING]
-> **Tested only on the LEGO® Piano (21323).** Other Powered Up hubs and motors
-> should work, but are unverified. **Do not run the piano motor at full speed —
+> **Tested on the LEGO® Piano (21323) and on a City Hub (88009) with a train
+> motor.** Other Powered Up hubs and motors should work, but are unverified.
+> **Do not run the piano motor at full speed —
 > the gears will skip.** The default speed is a safe **50 %**; raise it carefully.
 
 ## Features
@@ -26,6 +27,13 @@ supports **multiple hubs**, each added as its own device.
 - 🔌 **Connection switch** — connect or disconnect the hub from Home Assistant.
 - 🏎️ **Speed control** — a live slider (1–100%); defaults to a gear-safe 50%.
 - 📶 **Connected** binary sensor — shows the live Bluetooth connection status.
+- 🔋 **Battery** sensor — the hub's battery level in percent, as the hub reports it.
+- 🚦 **Hub alerts** — low voltage, high current, low signal strength and over
+  power, as the hub itself reports them.
+- 💡 **Hub light** — colour and brightness of the status light on the hub.
+- 🔘 **Hub button** — presses of the button on the hub as an automation trigger.
+- 🐢 **Soft start** — optionally ramp the motor up, so a train does not spin its wheels.
+- ⏻ **Switch off** — power the hub down from Home Assistant.
 - ➕ **Multiple devices** — add as many hubs as you like, one config entry each.
 - 🔁 **Auto‑reconnect** — re‑establishes the link when the hub comes back in range.
 - 🎚️ **Live device controls** — motor port, direction (Reverse toggle) and
@@ -82,11 +90,17 @@ That's the only setup question. Everything else is a **live control on the devic
 | --- | --- |
 | **Motor** (switch) | Run / stop the motor. |
 | **Speed** (number) | Run speed, 1–100 %. Defaults to a gear‑safe **50 %**. |
+| **Soft start** (number) | Seconds to go from standstill to the set speed, so a train does not spin its wheels. **0** (default) starts at once. |
 | **Reverse** (switch) | Off = forward, on = reverse direction. |
 | **Brake on stop** (switch) | Off = float/coast, on = brake/hold when stopped. |
 | **Motor port** (number) | Hub port the motor is on (**A=0, B=1, C=2, D=3**). |
 | **Connection** (switch) | Connect / disconnect the hub. |
+| **Switch off** (button) | Power the hub down to save its batteries. Switch it back on with its own button. |
 | **Connected** (binary sensor) | Live Bluetooth connection status. |
+| **Low voltage**, **High current**, **Low signal strength**, **Over power** (binary sensors) | The hub's own alerts, for example a stalled motor or nearly empty batteries. |
+| **Hub light** (light) | Colour and brightness of the status light on the hub. A City Hub switches the light off by itself when its button is pressed; Home Assistant is not told and keeps showing the last colour. |
+| **Hub button** (event) | Fires `pressed` / `released` for the button on the hub itself, to use as an automation trigger. |
+| **Battery** (sensor) | Battery level in percent. Keeps the last reported value while the hub is off. |
 
 > [!CAUTION]
 > Full speed (100 %) will skip the LEGO Piano (21323) gears. Keep the Speed at or near the default 50 % for that set.

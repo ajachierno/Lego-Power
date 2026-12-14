@@ -16,12 +16,34 @@ from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 
 from . import lego
-from .const import LEGO_HUB_CHARACTERISTIC_UUID, MAX_SPEED, MIN_SPEED
+from .const import (
+    DEFAULT_RAMP_TIME,
+    LEGO_HUB_CHARACTERISTIC_UUID,
+    MAX_RAMP_TIME,
+    MAX_SPEED,
+    MIN_RAMP_TIME,
+    MIN_SPEED,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 # How many times bleak-retry-connector retries a single connection attempt.
 _CONNECT_ATTEMPTS = 3
+
+# How long to wait for the hub's first answers before asking again.
+_RETRY_SECONDS = 3
+
+# Time between two power steps of a soft start. Short enough to look smooth,
+# long enough not to flood the Bluetooth link.
+_RAMP_STEP_SECONDS = 0.1
+
+# The alerts worth watching on a battery powered hub with a motor.
+HUB_ALERTS = (
+    lego.HUB_ALERT_LOW_VOLTAGE,
+    lego.HUB_ALERT_HIGH_CURRENT,
+    lego.HUB_ALERT_LOW_SIGNAL_STRENGTH,
+    lego.HUB_ALERT_OVER_POWER,
+)
 
 
 class LegoPowerConnectionError(Exception):
@@ -55,6 +77,19 @@ class LegoPowerHub:
         self._running = False
         self._should_stay_connected = False
         self._callbacks: set[Callable[[], None]] = set()
+        self._button_callbacks: set[Callable[[bool], None]] = set()
+        self._button_pressed: bool | None = None
+        self._battery_level: int | None = None
+        # Soft start: the power last sent to the motor and the running ramp.
+        self._ramp_time = DEFAULT_RAMP_TIME
+        self._applied_power = 0
+        self._ramp_task: asyncio.Task[None] | None = None
+        # Hub alerts as last reported: alert type -> active.
+        self._alerts: dict[int, bool] = {}
+        # What the hub says is plugged into each port: port id -> IO type id.
+        self._attached: dict[int, int] = {}
+        # Whether the status light was put into RGB mode on this connection.
+        self._light_in_rgb_mode = False
 
     @staticmethod
     def _clamp_speed(value: int) -> int:
@@ -82,6 +117,40 @@ class LegoPowerHub:
         return self._running and self.connected
 
     @property
+    def battery_level(self) -> int | None:
+        """Return the last battery percentage the hub reported, if any.
+
+        The value is kept across disconnects: a hub that has switched itself
+        off is exactly when the last known level is worth seeing.
+        """
+        return self._battery_level
+
+    @property
+    def light_port(self) -> int | None:
+        """Return the port of the hub's own status light, once announced."""
+        for port, io_type in self._attached.items():
+            if io_type == lego.IO_TYPE_RGB_LIGHT:
+                return port
+        return None
+
+    async def async_set_light(self, red: int, green: int, blue: int) -> None:
+        """Set the colour of the hub's status light."""
+        port = self.light_port
+        if port is None:
+            raise LegoPowerConnectionError("This hub has not announced a light")
+        if not self._light_in_rgb_mode:
+            # The specification says the colour command selects the mode
+            # itself. A City Hub acknowledged it and showed nothing until
+            # the port had been set to RGB mode explicitly.
+            await self._write(lego.set_port_mode(port, lego.RGB_LIGHT_MODE_RGB))
+            self._light_in_rgb_mode = True
+        await self._write(lego.set_rgb_light(port, red, green, blue))
+
+    def alert(self, alert: int) -> bool | None:
+        """Return whether ``alert`` is active, or None if never reported."""
+        return self._alerts.get(alert)
+
+    @property
     def should_stay_connected(self) -> bool:
         """Return True when the hub is meant to maintain a connection."""
         return self._should_stay_connected
@@ -95,10 +164,73 @@ class LegoPowerHub:
 
         return _remove
 
+    def register_button_callback(
+        self, callback: Callable[[bool], None]
+    ) -> Callable[[], None]:
+        """Register a listener for the hub's own button (True = pressed)."""
+        self._button_callbacks.add(callback)
+
+        def _remove() -> None:
+            self._button_callbacks.discard(callback)
+
+        return _remove
+
     def _notify(self) -> None:
         """Notify all registered listeners that state changed."""
         for callback in list(self._callbacks):
             callback()
+
+    @property
+    def ramp_time(self) -> float:
+        """Return the soft start time in seconds (0 = off)."""
+        return self._ramp_time
+
+    def set_ramp_time(self, seconds: float) -> None:
+        """Set the soft start time; applies from the next change of power."""
+        self._ramp_time = max(MIN_RAMP_TIME, min(MAX_RAMP_TIME, float(seconds)))
+        self._notify()
+
+    def _cancel_ramp(self) -> None:
+        """Stop a soft start that is still under way."""
+        if self._ramp_task is not None:
+            self._ramp_task.cancel()
+            self._ramp_task = None
+
+    async def _apply_power(self) -> None:
+        """Bring the motor to the configured power, gradually if asked to.
+
+        A motor without speed regulation (a train motor has no tacho) jumps
+        straight to the requested power and spins its wheels. The hub cannot
+        ramp such a motor itself, so the power is stepped up from here.
+        """
+        self._cancel_ramp()
+        target = self.signed_power
+        start = self._applied_power
+        span = abs(target - start)
+        # Scale the time to the distance: the full ramp time is for going
+        # from standstill to the set speed, a small speed change is quicker
+        # and a reversal passes through zero and takes twice as long.
+        seconds = self._ramp_time * span / max(abs(target), abs(start), 1)
+        steps = round(seconds / _RAMP_STEP_SECONDS)
+        if steps <= 1:
+            await self._write(lego.set_motor_power(self.port, target))
+            self._applied_power = target
+            return
+        self._ramp_task = self.hass.async_create_background_task(
+            self._ramp(self.port, start, target, steps), "lego_power soft start"
+        )
+
+    async def _ramp(self, port: int, start: int, target: int, steps: int) -> None:
+        """Step the motor power from ``start`` to ``target``."""
+        try:
+            for step in range(1, steps + 1):
+                power = round(start + (target - start) * step / steps)
+                await self._write(lego.set_motor_power(port, power))
+                self._applied_power = power
+                if step < steps:
+                    await asyncio.sleep(_RAMP_STEP_SECONDS)
+        except LegoPowerConnectionError as err:
+            _LOGGER.debug("Soft start on %s interrupted: %s", self.address, err)
 
     def set_speed_value(self, speed: int) -> None:
         """Set the run speed without sending anything to the hub."""
@@ -108,7 +240,7 @@ class LegoPowerHub:
         """Set the run speed, applying it live if the motor is running."""
         self._speed = self._clamp_speed(speed)
         if self.is_running:
-            await self._write(lego.set_motor_power(self.port, self.signed_power))
+            await self._apply_power()
         self._notify()
 
     def set_reverse_value(self, reverse: bool) -> None:
@@ -119,7 +251,7 @@ class LegoPowerHub:
         """Set the direction, re-applying live if the motor is running."""
         self.reverse = bool(reverse)
         if self.is_running:
-            await self._write(lego.set_motor_power(self.port, self.signed_power))
+            await self._apply_power()
         self._notify()
 
     def set_brake_on_stop_value(self, brake: bool) -> None:
@@ -143,10 +275,12 @@ class LegoPowerHub:
         was_running = self.is_running
         if was_running:
             # Stop the old port first so it does not keep spinning.
+            self._cancel_ramp()
             await self._write(lego.stop_motor(self.port, brake=self.brake_on_stop))
+            self._applied_power = 0
         self.port = new_port
         if was_running:
-            await self._write(lego.set_motor_power(self.port, self.signed_power))
+            await self._apply_power()
         self._notify()
 
     async def async_connect(self) -> None:
@@ -179,6 +313,10 @@ class LegoPowerHub:
 
             self._client = client
             self._should_stay_connected = True
+            # The hub announces every port again after each connect.
+            self._attached.clear()
+            self._button_pressed = None
+            self._light_in_rgb_mode = False
 
             try:
                 await client.start_notify(
@@ -190,9 +328,61 @@ class LegoPowerHub:
                     self.address,
                     exc_info=True,
                 )
+            else:
+                # Ask for the current state and for updates on every change.
+                # Hubs only answer once notifications are on, hence the
+                # `else`. Not being able to read this must never break motor
+                # control.
+                try:
+                    for message in self._subscriptions():
+                        await client.write_gatt_char(
+                            LEGO_HUB_CHARACTERISTIC_UUID, message, response=False
+                        )
+                except (BleakError, asyncio.TimeoutError):
+                    _LOGGER.debug(
+                        "Could not subscribe to hub updates of %s",
+                        self.address,
+                        exc_info=True,
+                    )
 
         _LOGGER.debug("Connected to LEGO hub %s (%s)", self.name, self.address)
         self._notify()
+        # A background task: Home Assistant must not wait for it while starting.
+        self.hass.async_create_background_task(
+            self._async_request_missing(), "lego_power request missing"
+        )
+
+    async def _async_request_missing(self) -> None:
+        """Ask once more for anything the hub has not reported yet.
+
+        The answers to the first requests arrive in one burst right after
+        connecting and some get lost on the way: seen on a City Hub behind a
+        Bluetooth proxy, where two of four alerts stayed unknown until the
+        next connection.
+        """
+        await asyncio.sleep(_RETRY_SECONDS)
+        messages = [
+            lego.request_alert(alert) for alert in HUB_ALERTS if alert not in self._alerts
+        ]
+        if self._battery_level is None:
+            messages.append(lego.request_battery_level())
+        try:
+            for message in messages:
+                await self._write(message)
+        except LegoPowerConnectionError:
+            _LOGGER.debug("Could not repeat the requests to %s", self.address)
+
+    @staticmethod
+    def _subscriptions() -> list[bytes]:
+        """Return the messages that make the hub report its state."""
+        messages = [
+            lego.enable_battery_updates(),
+            lego.request_battery_level(),
+            lego.enable_button_updates(),
+        ]
+        for alert in HUB_ALERTS:
+            messages += [lego.enable_alert_updates(alert), lego.request_alert(alert)]
+        return messages
 
     async def async_connect_safe(self) -> None:
         """Attempt to connect, swallowing connection errors."""
@@ -204,6 +394,8 @@ class LegoPowerHub:
     async def async_disconnect(self) -> None:
         """Stop the motor and disconnect, and stay disconnected."""
         self._should_stay_connected = False
+        self._cancel_ramp()
+        self._applied_power = 0
         async with self._lock:
             client = self._client
             self._client = None
@@ -228,14 +420,28 @@ class LegoPowerHub:
         if running:
             if not self.connected:
                 await self.async_connect()
-            await self._write(lego.set_motor_power(self.port, self.signed_power))
+            await self._apply_power()
             self._running = True
         else:
+            self._cancel_ramp()
             if self.connected:
                 await self._write(
                     lego.stop_motor(self.port, brake=self.brake_on_stop)
                 )
+            self._applied_power = 0
             self._running = False
+        self._notify()
+
+    async def async_switch_off(self) -> None:
+        """Make the hub power itself down.
+
+        The hub drops the link itself; it is picked up again as soon as it
+        is switched on by hand and starts advertising.
+        """
+        self._cancel_ramp()
+        await self._write(lego.switch_off_hub())
+        self._applied_power = 0
+        self._running = False
         self._notify()
 
     async def _write(self, data: bytes) -> None:
@@ -255,6 +461,8 @@ class LegoPowerHub:
     def _handle_disconnect(self, _client: BleakClientWithServiceCache) -> None:
         """Handle an unexpected disconnect from the hub."""
         _LOGGER.debug("LEGO hub %s disconnected", self.address)
+        self._cancel_ramp()
+        self._applied_power = 0
         self._client = None
         self._running = False
         self._notify()
@@ -264,7 +472,41 @@ class LegoPowerHub:
     def _handle_notification(self, _sender: int, data: bytearray) -> None:
         """Handle inbound notifications from the hub.
 
-        Notifications are currently only used to keep the link active; the
-        payloads (port info, hub alerts, etc.) are not yet interpreted.
+        Battery level, the hub button, hub alerts and port attach/detach events
+        are interpreted;
+        the other payloads just keep the link active.
         """
         _LOGGER.debug("Notification from %s: %s", self.address, data.hex())
+        message = bytes(data)
+        level = lego.parse_battery_level(message)
+        if level is not None and level != self._battery_level:
+            self._battery_level = level
+            self._notify()
+            return
+
+        pressed = lego.parse_button(message)
+        if pressed is not None:
+            # The hub answers the subscription with the current state. That
+            # first report is not a press or a release, so it only sets the
+            # baseline; after that every change is passed on.
+            previous, self._button_pressed = self._button_pressed, pressed
+            if previous is not None and previous != pressed:
+                for callback in list(self._button_callbacks):
+                    callback(pressed)
+            return
+
+        alert = lego.parse_alert(message)
+        if alert is not None:
+            if self._alerts.get(alert[0]) != alert[1]:
+                self._alerts[alert[0]] = alert[1]
+                self._notify()
+            return
+
+        attached = lego.parse_attached_io(message)
+        if attached is not None:
+            port, event, io_type = attached
+            if event == lego.IO_EVENT_DETACHED:
+                self._attached.pop(port, None)
+            elif io_type is not None:
+                self._attached[port] = io_type
+            self._notify()

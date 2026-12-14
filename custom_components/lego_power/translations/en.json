@@ -43,11 +43,49 @@
       },
       "port": {
         "name": "Motor port"
+      },
+      "ramp_time": {
+        "name": "Soft start"
       }
     },
     "binary_sensor": {
       "connected": {
         "name": "Connected"
+      },
+      "low_voltage": {
+        "name": "Low voltage"
+      },
+      "high_current": {
+        "name": "High current"
+      },
+      "low_signal_strength": {
+        "name": "Low signal strength"
+      },
+      "over_power": {
+        "name": "Over power"
+      }
+    },
+    "button": {
+      "switch_off": {
+        "name": "Switch off"
+      }
+    },
+    "event": {
+      "hub_button": {
+        "name": "Hub button",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "pressed": "Pressed",
+              "released": "Released"
+            }
+          }
+        }
+      }
+    },
+    "light": {
+      "hub_light": {
+        "name": "Hub light"
       }
     }
   }
